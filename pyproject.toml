@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bamboo-press-align"
+version = "0.1.0"
+description = "Multi-daylight bamboo scrimber hot-press micro-batch feature alignment and shear bond-strength aggregation engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+bamboo-press-align = "bamboo_press_align.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

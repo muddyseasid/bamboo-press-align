@@ -1,0 +1,32 @@
+{
+  "intake": {
+    "shard_count": 4,
+    "allow_duplicate_billets": false,
+    "min_platen_temp_c": -50.0,
+    "max_platen_temp_c": 10000000000.0
+  },
+  "normalization": {
+    "decimal_precision": 34,
+    "variance_floor": 1e-12
+  },
+  "shard_combine": {
+    "fixed_scale_exp": 11
+  },
+  "scheduler": {
+    "base_lr": 0.05,
+    "momentum": 0.7,
+    "curing_decay": 0.08,
+    "max_grad_norm": 4.0,
+    "l2_regularization": 0.001
+  },
+  "void_fence": {
+    "quarantine_z_threshold": 3.5,
+    "drift_warning_threshold": 2.2,
+    "min_baseline_samples": 4,
+    "temperature_scale": 1.0
+  },
+  "ledger": {
+    "db_path": ":memory:",
+    "busy_timeout_ms": 5000
+  }
+}
