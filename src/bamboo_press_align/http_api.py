@@ -19,7 +19,10 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List available HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/platen/batches", "summary": "Ingest and align a platen micro-batch"},
     {"method": "GET", "path": "/api/v1/platen/state", "summary": "Inspect current revision, weights, and fence"},
+    {"method": "POST", "path": "/api/v1/platen/revoke", "summary": "Withdraw a sampled faulty batch and post scoped reconciliation correction"},
     {"method": "POST", "path": "/api/v1/platen/rollback", "summary": "Roll back revision and fence downstream modules"},
+    {"method": "GET", "path": "/api/v1/platen/reconciliation", "summary": "List hash-chained reconciliation evidence vouchers"},
+    {"method": "GET", "path": "/api/v1/platen/reconcile", "summary": "Alias for the reconciliation evidence report"},
     {"method": "POST", "path": "/api/v1/platen/audit", "summary": "Run six-mode parity audit on demand"},
 )
 
@@ -62,6 +65,12 @@ class PressApiDispatcher:
             if upper_method == "GET" and clean_path == "/api/v1/platen/state":
                 return int(HTTPStatus.OK), self._pipeline.get_state()
 
+            if upper_method == "GET" and clean_path == "/api/v1/platen/reconciliation":
+                return int(HTTPStatus.OK), self._pipeline.get_reconciliation_report()
+
+            if clean_path == "/api/v1/platen/reconcile" and upper_method in ("GET", "POST"):
+                return int(HTTPStatus.OK), self._pipeline.get_reconciliation_report()
+
             if upper_method == "POST" and clean_path == "/api/v1/platen/batches":
                 batch_key = str(payload.get("batch_key", "")).strip()
                 readings = payload.get("readings")
@@ -76,6 +85,19 @@ class PressApiDispatcher:
                     readings=readings,
                     expected_revision=int(exp_rev) if exp_rev is not None else None,
                     causal_cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+                )
+                return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and clean_path == "/api/v1/platen/revoke":
+                batch_key = str(payload.get("batch_key", "")).strip()
+                if not batch_key:
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "batch_key (str) is required"}
+                exp_rev = payload.get("expected_revision")
+                reason = str(payload.get("reason", "sampling_inspection_withdrawal"))
+                result = self._pipeline.revoke_batch(
+                    batch_key=batch_key,
+                    reason=reason,
+                    expected_revision=int(exp_rev) if exp_rev is not None else None,
                 )
                 return int(HTTPStatus.OK), result
 

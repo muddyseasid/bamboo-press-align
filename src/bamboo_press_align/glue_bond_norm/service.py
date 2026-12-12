@@ -95,6 +95,60 @@ def merge_feature_moments(
         )
 
 
+def subtract_feature_moments(
+    current: FeatureMomentStats,
+    removed: FeatureMomentStats,
+    config: NormConfig | None = None,
+) -> FeatureMomentStats:
+    """Inverse of :func:`merge_feature_moments` for exact batch retraction.
+
+    Given ``current = merge(remaining, removed)`` recovers the sufficient moments of
+    ``remaining`` in high-precision Decimal so a revoked batch's normalization baseline
+    can be corrected without re-reading raw telemetry or recomputing the whole line.
+    """
+    cfg = config or NormConfig()
+    if current.feature_name != removed.feature_name:
+        raise ValueError(f"Mismatched feature names: {current.feature_name} vs {removed.feature_name}")
+    n_total = int(current.count)
+    n_removed = int(removed.count)
+    n_remaining = n_total - n_removed
+    if n_removed <= 0:
+        return current
+    if n_remaining <= 0:
+        return compute_shifted_feature_moments(current.feature_name, (), cfg)
+
+    with localcontext() as ctx:
+        ctx.prec = max(28, cfg.decimal_precision)
+        n_a, n_b = Decimal(n_remaining), Decimal(n_removed)
+        n_total_d = Decimal(n_total)
+        mean_total = Decimal(current.mean_str)
+        mean_removed = Decimal(removed.mean_str)
+        # mean_total = mean_remaining + (mean_removed - mean_remaining) * n_removed / n_total
+        mean_remaining = (mean_total * n_total_d - mean_removed * n_b) / n_a
+        delta = mean_removed - mean_remaining
+        m2_remaining = (
+            Decimal(current.m2_str)
+            - Decimal(removed.m2_str)
+            - (delta * delta) * (n_a * n_b) / n_total_d
+        )
+        if m2_remaining < 0:
+            m2_remaining = Decimal("0")
+        denom = n_remaining - cfg.ddof if n_remaining > cfg.ddof else 1
+        variance = max(0.0, float(m2_remaining / Decimal(denom))) if denom > 0 else 0.0
+        is_zero_var = variance <= cfg.variance_floor
+        return FeatureMomentStats(
+            feature_name=current.feature_name,
+            count=n_remaining,
+            anchor_str=current.anchor_str,
+            mean_str=format(mean_remaining, "f"),
+            m2_str=format(m2_remaining, "f"),
+            variance=0.0 if is_zero_var else variance,
+            std_dev=0.0 if is_zero_var else math.sqrt(variance),
+            is_empty=False,
+            is_zero_variance=is_zero_var,
+        )
+
+
 class GlueBondNormService:
     """Manages revision-fenced shifted central-moment baselines and feature standardization."""
 
@@ -148,6 +202,22 @@ class GlueBondNormService:
         self._baseline = self.merge_snapshots(self._baseline, batch_snapshot, batch_snapshot.resin_revision)
         self._active_revision = batch_snapshot.resin_revision
         return self._baseline
+
+    def subtract_snapshot(
+        self,
+        current: NormalizationSnapshot,
+        removed: NormalizationSnapshot,
+        resin_revision: int,
+    ) -> NormalizationSnapshot:
+        """Exactly retract a batch's moment contribution from a cumulative snapshot."""
+        if removed.empty_tier or removed.sample_count <= 0:
+            return current
+        remaining_count = current.sample_count - removed.sample_count
+        stats = tuple(
+            subtract_feature_moments(current.feature_stats[i], removed.feature_stats[i], self._config)
+            for i in range(len(FEATURE_NAMES))
+        )
+        return NormalizationSnapshot(resin_revision, max(0, remaining_count), stats, remaining_count <= 0)
 
     def transform_readings(
         self, readings: Iterable[PlatenReading], snapshot: NormalizationSnapshot | None = None

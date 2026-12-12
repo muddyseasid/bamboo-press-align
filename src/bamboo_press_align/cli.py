@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Sequence
 
 from bamboo_press_align.pipeline import BambooPressPipeline
@@ -64,6 +65,23 @@ def _cmd_fault_replay(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    """Run the withdrawal correction, clean-counterfactual, and shuffled-replay drill."""
+    pipeline = BambooPressPipeline(db_path=args.db)
+    auditor = PressReplayAuditService(shard_count=args.shards)
+    try:
+        report = auditor.run_reconciliation_drill(pipeline, items=args.items)
+    finally:
+        pipeline.close()
+    payload = {"command": "reconcile", **report}
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+    return 0 if report["passed"] else 1
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     pipeline = BambooPressPipeline(db_path=args.db)
     auditor = PressReplayAuditService(shard_count=args.shards)
@@ -119,6 +137,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fault.add_argument("--shards", type=int, default=4, help="Canonical shard count.")
     p_fault.set_defaults(func=_cmd_fault_replay)
+
+    p_reconcile = sub.add_parser(
+        "reconcile",
+        help="Withdraw a delaminated batch, verify scoped correction, replay parity, evidence chain, and 1000-billet limits.",
+    )
+    p_reconcile.add_argument("--db", default=":memory:", help="SQLite database path (default :memory:).")
+    p_reconcile.add_argument("--items", type=int, default=1000, help="Billet count for the resource benchmark.")
+    p_reconcile.add_argument("--shards", type=int, default=4, help="Canonical shard count.")
+    p_reconcile.add_argument("--out", default=None, help="Optional path to write the reconciliation evidence report JSON.")
+    p_reconcile.set_defaults(func=_cmd_reconcile)
 
     p_serve = sub.add_parser("serve", help="Start the standard-library HTTP API server.")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host address.")

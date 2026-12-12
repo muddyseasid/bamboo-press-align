@@ -8,6 +8,7 @@ from bamboo_press_align.press_replay_audit.contracts import (
 )
 from bamboo_press_align.press_replay_audit.service import (
     PressReplayAuditService,
+    generate_delamination_readings,
     generate_press_readings,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "ParityModeReport",
     "PressReplayAuditService",
     "SixModeParityAudit",
+    "generate_delamination_readings",
     "generate_press_readings",
 ]

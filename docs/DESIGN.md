@@ -25,6 +25,9 @@ char_grad_scheduler   void_outlier_fence
   lamination_wal_db
          │
          ▼
+ ledger_reconcile
+         │
+         ▼
  press_replay_audit   (and top-level pipeline.py -> http_api.py -> cli.py)
 ```
 
@@ -49,6 +52,18 @@ No circular imports or shared grab-bag helper files exist.
 
 ### 6. SQLite WAL Persistence & Optimistic Locking
 `lamination_wal_db` enables `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA foreign_keys=ON`, wrapping all state transitions in `BEGIN IMMEDIATE` transactions. Every commit verifies `batch_key` idempotency (identical payload digest replays cleanly without double-stepping; mismatched payload digest raises `LedgerConflictError`) and checks `expected_revision` against `ledger_head.current_revision` (`OptimisticLockError`).
+
+### 7. Scoped Withdrawal Reconciliation & Receipt Vouchers
+Sampling inspection can withdraw a delaminated batch after it has already influenced the cumulative aggregate, scheduler weights, normalization baseline, and fence state. Two naive corrections are deliberately rejected: replaying the entire line from raw readings after every withdrawal recomputes downstream calibrations and makes press weights jump repeatedly; gating only new boards leaves the deviation already booked in the ledger.
+
+`ledger_reconcile.LedgerReconcileService` instead determines the minimal correction scope from the registry:
+
+- **Scope analysis**: classify every `platen_commits` row (`committed` / `revoked` / `rolled_back`); the correction excludes the triggered key plus all previously revoked keys and retains every other committed batch in revision order.
+- **Frontier exact restore**: when the triggered commit is the current ledger head, the corrected frontier is its immutable parent `RevisionRecord` (weights/velocity/step, norm moments, fence state, cumulative aggregate). The incremental fixed-point retraction is cross-checked against the parent parity digest and an independent rebuild over retained aggregates (`parent_matches_rebuild`, `retraction_matches_rebuild`).
+- **Scoped checkpoint replay**: when the withdrawn batch is buried under later accepted commits, a fresh scheduler/fence/norm replay consumes only persisted `PlatenShardAggregate` integers and revision-delta norm snapshots (exact inverse moment merge via `subtract_feature_moments`). This is linear in the number of committed batches and constant in billet count; it produces one correction revision without mutating any historical revision or receipt.
+- **Coherent fences**: `record_revocation` relabels the corrected `WeightState`/`NormalizationSnapshot`/`VoidFenceState` to the actual new revision id, so the next submission passes the scheduler and fence revision checks against the WAL head.
+- **Receipt parity**: the pipeline freezes the exact first-issue response in `platen_commits.receipt_json`. The ingestion fast path returns that voucher (with `replayed=true`) for any same-`batch_key`/same-payload replay regardless of ordering or later revocation/rollback, and performs no module mutation or revision append.
+- **Evidence**: each correction appends a `reconciliation_evidence` row with scope items, before/after weight and digest fingerprints, cross-check results, and a SHA-256 digest over the canonical record chained to the previous voucher. `LedgerReconcileService.verify_chain` recomputes self-digests and links for independent review. The `reconcile` CLI and `run_reconciliation_drill` exercise the complete incident plus the 1000-billet time/memory guards.
 
 ## Phase-2 Evolution Hooks
 

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from typing import Any, Mapping
 
 from bamboo_press_align.char_grad_scheduler.contracts import WeightState
 from bamboo_press_align.glue_bond_norm.contracts import NormalizationSnapshot
@@ -33,11 +34,17 @@ SCHEMA_STMTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS platen_commits ("
     "batch_key TEXT PRIMARY KEY, revision_id INTEGER NOT NULL, payload_digest TEXT NOT NULL,"
     " parity_digest TEXT NOT NULL, sample_count INTEGER NOT NULL, aggregate_json TEXT NOT NULL,"
-    " status TEXT NOT NULL DEFAULT 'committed', created_at_ms INTEGER NOT NULL);",
+    " status TEXT NOT NULL DEFAULT 'committed', created_at_ms INTEGER NOT NULL,"
+    " receipt_json TEXT);",
     "CREATE TABLE IF NOT EXISTS revoked_presses ("
     "revocation_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL UNIQUE,"
     " revoked_at_revision INTEGER NOT NULL, reason TEXT NOT NULL,"
     " retracted_aggregate_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS reconciliation_evidence ("
+    "evidence_id TEXT PRIMARY KEY, correction_revision INTEGER NOT NULL,"
+    " trigger_batch_key TEXT NOT NULL, method TEXT NOT NULL, evidence_digest TEXT NOT NULL,"
+    " previous_evidence_digest TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL,"
+    " created_at_ms INTEGER NOT NULL);",
 )
 
 INSERT_REV_SQL = (
@@ -76,6 +83,12 @@ class LaminationWalDbService:
         with self._lock:
             for stmt in SCHEMA_STMTS:
                 self._conn.execute(stmt)
+            # Forward-compatible migration for ledgers created before receipt snapshots existed.
+            try:
+                self._conn.execute("ALTER TABLE platen_commits ADD COLUMN receipt_json TEXT;")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     def journal_mode(self) -> str:
         with self._lock:
@@ -248,9 +261,21 @@ class LaminationWalDbService:
                     " retracted_aggregate_json, created_at_ms) VALUES (?, ?, ?, ?, ?);",
                     (batch_key, new_rev, reason, str(row["aggregate_json"]), now_ms),
                 )
+                # Re-label the corrected checkpoint to the actual correction revision so the
+                # scheduler/fence revision fences stay coherent with the WAL head.
+                w_fixed = WeightState(
+                    weight_state.weights, weight_state.velocity, weight_state.step_index, new_rev
+                )
+                n_fixed = NormalizationSnapshot(
+                    new_rev, norm_snapshot.sample_count, norm_snapshot.feature_stats, norm_snapshot.empty_tier
+                )
+                f_fixed = VoidFenceState(
+                    new_rev, fence_state.observed_batches, fence_state.baseline_mse,
+                    fence_state.baseline_mse_var, fence_state.quarantined_bays,
+                )
                 self._insert_revision(
-                    new_rev, cur_rev, "revocation", batch_key, weight_state, norm_snapshot,
-                    fence_state, updated_cumulative, updated_parity_digest, now_ms,
+                    new_rev, cur_rev, "revocation", batch_key, w_fixed, n_fixed,
+                    f_fixed, updated_cumulative, updated_parity_digest, now_ms,
                 )
                 self._conn.execute("UPDATE ledger_head SET current_revision = ?, max_revision_id = ? WHERE id = 1;", (new_rev, new_rev))
                 self._conn.execute("COMMIT;")
@@ -296,3 +321,69 @@ class LaminationWalDbService:
                 " FROM platen_commits ORDER BY revision_id ASC, batch_key ASC;"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_commit_row(self, batch_key: str) -> dict[str, Any] | None:
+        """Return the full idempotency registry row (including persisted receipt snapshot)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM platen_commits WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_commit_records(self) -> list[dict[str, Any]]:
+        """Return every commit registry row with its exact persisted batch aggregate."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT batch_key, revision_id, payload_digest, parity_digest, sample_count,"
+                " aggregate_json, status, created_at_ms, receipt_json"
+                " FROM platen_commits ORDER BY revision_id ASC, batch_key ASC;"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_commit_receipt(self, batch_key: str, receipt: Mapping[str, object]) -> None:
+        """Persist the exact first-issue receipt so later replays echo the initial voucher."""
+        raw = _dump(dict(receipt))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE platen_commits SET receipt_json = ? WHERE batch_key = ?;",
+                (raw, batch_key),
+            )
+
+    def peek_next_revision_id(self) -> int:
+        """Return the revision id the next append will use without taking a write lock."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT max_revision_id FROM ledger_head WHERE id = 1;"
+            ).fetchone()
+            if row is None:
+                return 1
+            return int(row["max_revision_id"]) + 1
+
+    def insert_reconciliation_evidence(self, record: Mapping[str, object]) -> None:
+        """Persist one hash-chained reconciliation evidence voucher."""
+        raw = _dump(dict(record))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO reconciliation_evidence"
+                " (evidence_id, correction_revision, trigger_batch_key, method, evidence_digest,"
+                " previous_evidence_digest, evidence_json, created_at_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    str(record["evidence_id"]),
+                    int(record["correction_revision"]),
+                    str(record["trigger_batch_key"]),
+                    str(record["method"]),
+                    str(record["evidence_digest"]),
+                    str(record.get("previous_evidence_digest", "")),
+                    raw,
+                    int(record["created_at_ms"]),
+                ),
+            )
+
+    def list_reconciliation_evidence(self) -> list[dict[str, object]]:
+        """Return all reconciliation vouchers in append (chain) order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT evidence_json FROM reconciliation_evidence ORDER BY rowid ASC;"
+            ).fetchall()
+            return [json.loads(str(row["evidence_json"])) for row in rows]

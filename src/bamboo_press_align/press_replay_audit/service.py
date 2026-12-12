@@ -68,6 +68,37 @@ def generate_press_readings(
     return readings
 
 
+def generate_delamination_readings(
+    count: int = 12,
+    seed: int = 999,
+    base_ts_ms: int = 1_710_000_000_000,
+) -> list[PlatenReading]:
+    """Generate a sampled delaminated batch: normal telemetry with collapsed shear on a bad bay."""
+    base = generate_press_readings(
+        count=count, seed=seed, base_ts_ms=base_ts_ms, resin_rev=3, bays=("BAY-DEL", "BAY-A")
+    )
+    defective: list[PlatenReading] = []
+    for i, reading in enumerate(base):
+        if i % 2 == 0:
+            defective.append(
+                PlatenReading(
+                    press_bay="BAY-DEL",
+                    daylight_tier=(i % 8) + 1,
+                    billet_id=f"DELAM-{seed}-{i:04d}",
+                    cycle_ts_ms=reading.cycle_ts_ms,
+                    resin_formula_rev=3,
+                    platen_temp_c=reading.platen_temp_c,
+                    hydraulic_mpa=reading.hydraulic_mpa,
+                    resin_solids_pct=reading.resin_solids_pct,
+                    strip_moisture_pct=reading.strip_moisture_pct,
+                    target_shear_mpa=round(3.2 + (i % 5) * 0.35, 6),
+                )
+            )
+        else:
+            defective.append(reading)
+    return defective
+
+
 class PressReplayAuditService:
     """Runs six-mode parity checks, fault-replay drills, and bounded-memory benchmarks."""
 
@@ -280,3 +311,125 @@ class PressReplayAuditService:
             items, len(chunks), elapsed_ms, float(items) / max(elapsed_ms / 1000.0, 1e-6),
             p95_ms, float(peak_bytes) / 1024.0, combined.parity_digest,
         )
+
+    def run_reconciliation_drill(self, pipeline: object, items: int = 1000) -> dict[str, object]:
+        """End-to-end withdrawal -> scoped correction -> clean new-press -> replay parity drill.
+
+        Compares the corrected pipeline against a clean counterfactual that never ingested
+        the delaminated batch, replays old batches in shuffled order, verifies the evidence
+        chain, and re-runs the thousand-billet resource benchmark against conservative limits.
+        """
+        from bamboo_press_align.pipeline import BambooPressPipeline
+
+        if items <= 0:
+            raise ValueError("items must be positive")
+
+        good_1 = generate_press_readings(count=12, seed=101)
+        delam = generate_delamination_readings(count=12, seed=999)
+        new_press = generate_press_readings(count=12, seed=303)
+
+        clean = BambooPressPipeline(db_path=":memory:")
+        try:
+            clean_first = clean.ingest_batch("drill-good-1", good_1, expected_revision=0)
+            clean_new = clean.ingest_batch("drill-new-press", new_press, expected_revision=1)
+            clean_weights = list(clean_new["updated_weights"])  # type: ignore[index]
+            clean_preds = clean.predict_shear(new_press)  # type: ignore[attr-defined]
+        finally:
+            clean.close()
+
+        first_receipts: dict[str, dict[str, object]] = {}
+        first_receipts["drill-good-1"] = pipeline.ingest_batch(  # type: ignore[attr-defined]
+            "drill-good-1", good_1, expected_revision=0
+        )
+        first_receipts["drill-delam"] = pipeline.ingest_batch(  # type: ignore[attr-defined]
+            "drill-delam", delam, expected_revision=1
+        )
+        withdrawal = pipeline.revoke_batch(  # type: ignore[attr-defined]
+            "drill-delam", reason="sampling_inspection_withdrawal"
+        )
+        correction_rev = int(withdrawal["revoked_at_revision"])  # type: ignore[arg-type]
+        corrected_new = pipeline.ingest_batch(  # type: ignore[attr-defined]
+            "drill-new-press", new_press, expected_revision=correction_rev
+        )
+        corrected_weights = list(corrected_new["updated_weights"])  # type: ignore[index]
+        corrected_preds = pipeline.predict_shear(new_press)  # type: ignore[attr-defined]
+
+        weight_max_diff = max(abs(float(a) - float(b)) for a, b in zip(clean_weights, corrected_weights))
+        pred_max_diff = max(abs(a - b) for a, b in zip(clean_preds, corrected_preds))
+        digest_match = (
+            corrected_new["batch_parity_digest"] == clean_new["batch_parity_digest"]
+            and corrected_new["cumulative_parity_digest"] == clean_new["cumulative_parity_digest"]
+            and corrected_new["drift_status"] == clean_new["drift_status"]
+        )
+
+        # Out-of-order replay of every old batch (including the withdrawn key) must echo
+        # the exact initial receipt fields.
+        replay_inputs = {
+            "drill-good-1": good_1,
+            "drill-delam": delam,
+            "drill-new-press": new_press,
+        }
+        replay_order = ["drill-new-press", "drill-delam", "drill-good-1"]
+        random.Random(4242).shuffle(replay_order)
+        replay_parity = True
+        replay_details: dict[str, object] = {}
+        for key in replay_order:
+            replay = pipeline.ingest_batch(key, replay_inputs[key])  # type: ignore[attr-defined]
+            first = first_receipts.get(key) or (
+                corrected_new if key == "drill-new-press" else None
+            )
+            if first is None:
+                continue
+            mismatches: list[str] = []
+            for field in (
+                "revision_id", "valid_samples", "rejected_samples", "batch_parity_digest",
+                "cumulative_parity_digest", "weight_digest", "updated_weights",
+                "drift_status", "quarantined_bays",
+            ):
+                if first.get(field) != replay.get(field):
+                    mismatches.append(field)
+            if not replay.get("replayed") or mismatches:
+                replay_parity = False
+                replay_details[key] = {"replayed": replay.get("replayed"), "mismatches": mismatches}
+            else:
+                replay_details[key] = {"replayed": True, "mismatches": []}
+
+        report = pipeline.get_reconciliation_report()  # type: ignore[attr-defined]
+        chain_valid = bool(report["chain_valid"])
+        evidence = report["evidence"][-1] if report["evidence"] else None  # type: ignore[index]
+        checks = (evidence or {}).get("checks", {}) if isinstance(evidence, dict) else {}
+
+        bench = self.run_benchmark(items=items, batches=max(1, math.ceil(items / 50)))
+        resource_ok = bench.elapsed_ms < 15_000.0 and bench.peak_memory_kib < 250_000.0
+
+        passed = bool(
+            weight_max_diff <= 1e-12
+            and pred_max_diff <= 1e-9
+            and digest_match
+            and replay_parity
+            and chain_valid
+            and checks.get("retraction_matches_rebuild") is True
+            and checks.get("correction_digest_matches_rebuild") is True
+            and resource_ok
+        )
+        return {
+            "passed": passed,
+            "scenario": "sampled_delamination_withdrawal_then_new_press_and_shuffled_replay",
+            "correction_method": withdrawal.get("correction_method"),
+            "correction_revision": correction_rev,
+            "weight_max_abs_diff": weight_max_diff,
+            "prediction_max_abs_diff": pred_max_diff,
+            "clean_counterfactual_digest_match": digest_match,
+            "replay_receipt_parity": replay_parity,
+            "replay_details": replay_details,
+            "evidence_chain_valid": chain_valid,
+            "evidence_count": report["evidence_count"],
+            "latest_evidence": evidence,
+            "cross_checks": checks,
+            "benchmark": bench.to_dict(),
+            "resource_limits": {
+                "max_elapsed_ms": 15_000.0,
+                "max_peak_memory_kib": 250_000.0,
+            },
+            "resource_within_limits": resource_ok,
+        }
